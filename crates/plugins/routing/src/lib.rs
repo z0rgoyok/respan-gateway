@@ -61,6 +61,7 @@ pub struct Routes {
     /// The rules, in the order added.
     rules: Vec<Arc<Rule>>,
     target: Option<String>,
+    client_providers: HashMap<String, Vec<String>>,
     stats: Stats,
     catalog: Arc<Catalog>,
 }
@@ -150,6 +151,17 @@ impl Routes {
         self
     }
 
+    /// Limit a named client to exact named routes served by these providers.
+    pub fn with_client_providers(mut self, client: String, providers: Vec<String>) -> Self {
+        self.client_providers.insert(client, providers);
+        self
+    }
+
+    /// The provider allowlist of a restricted client, including an empty deny-all list.
+    pub fn client_providers(&self, client: Option<&str>) -> Option<&[String]> {
+        self.client_providers.get(client?).map(Vec::as_slice)
+    }
+
     /// What it knows of models.
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
@@ -216,6 +228,9 @@ impl Routes {
                     return Some(planned);
                 }
             }
+            if self.client_providers(ask.client).is_some() {
+                return None;
+            }
             let named = model.split_once('/');
             let named = named.and_then(|(p, rest)| one(By::Named, p, Some(rest)));
             if named.is_some() {
@@ -234,6 +249,9 @@ impl Routes {
             if let Some(planned) = listed.and_then(|p| one(By::Listed, p, None)) {
                 return Some(planned);
             }
+        }
+        if self.client_providers(ask.client).is_some() {
+            return None;
         }
         self.target
             .iter()
@@ -272,7 +290,11 @@ impl Routes {
             return None;
         }
         let mut usable = Vec::new();
+        let providers = self.client_providers(ask.client);
         for candidate in &rule.to {
+            if providers.is_some_and(|allowed| !allowed.contains(&candidate.provider)) {
+                continue;
+            }
             let model = candidate.model_for(ask.model);
             let card = model.as_deref().map(|m| self.card(&candidate.provider, m));
             let Some(internal) = self.internal(&candidate.provider, ask, card.as_ref()) else {
@@ -530,11 +552,15 @@ impl Routing {
 #[async_trait]
 impl Plugin for Routing {
     async fn on_client(&self, cx: &mut ClientContext) -> Result<Option<Response>, Fault> {
+        let client = self.client.as_ref().and_then(|name| name(cx));
+        let scoped = self.routes.client_providers(client.as_deref()).is_some();
         let Some((kind, model)) = self.formats.get(cx.format()) else {
+            if scoped {
+                return Err(Fault::not_found("format unavailable for this client"));
+            }
             return Ok(None);
         };
         let asked = (model.read)(cx)?;
-        let client = self.client.as_ref().and_then(|client| client(cx));
         let tools = model.tools.as_ref();
         let ask = Ask {
             kind,
@@ -544,6 +570,9 @@ impl Plugin for Routing {
             tools: self.tools_added || tools.is_none_or(|tools| tools(cx)),
         };
         let Some(mut planned) = self.routes.plan(&ask) else {
+            if scoped {
+                return Err(Fault::not_found("model unavailable for this client"));
+            }
             return Err(Fault::not_found(format!(
                 "no provider serves {kind} requests; add one to the config"
             )));
@@ -571,6 +600,15 @@ impl Plugin for Routing {
     }
 
     async fn on_provider(&self, px: &mut ProviderContext) -> Result<(), Fault> {
+        let client = self.client.as_ref().and_then(|name| name(px.client()));
+        if let Some(allowed) = self.routes.client_providers(client.as_deref()) {
+            let permitted = self.routes.providers.iter().any(|(provider, speaks)| {
+                allowed.contains(provider) && speaks.iter().any(|s| s.internal == px.provider())
+            });
+            if !permitted {
+                return Err(Fault::not_found("provider unavailable for this client"));
+            }
+        }
         let Some(chosen) = px.extensions().get::<Chosen>().cloned() else {
             return Ok(());
         };

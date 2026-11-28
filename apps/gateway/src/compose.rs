@@ -110,7 +110,23 @@ pub fn compose(
         ));
     }
     let catalog = catalog(&upstreams, config)?;
-    let routes = Arc::new(routes(&upstreams, rules, routing.default.clone()).with_catalog(catalog));
+    let mut routes = routes(&upstreams, rules, routing.default.clone()).with_catalog(catalog);
+    for (client, providers) in &routing.client_providers {
+        if config.relay || !keys.iter().any(|key| key.name == *client) {
+            return Err(Fault::config(format!(
+                "routing.client_providers: {client} needs a named client key on a managed gateway"
+            )));
+        }
+        for provider in providers {
+            if !upstreams.iter().any(|u| u.name == *provider) {
+                return Err(Fault::config(format!(
+                    "routing.client_providers: {client}: unknown provider {provider}"
+                )));
+            }
+        }
+        routes = routes.with_client_providers(client.clone(), providers.clone());
+    }
+    let routes = Arc::new(routes);
     let gateway = (served.into_iter()).try_fold(gateway, |gateway, f| f.serve(gateway, &routes))?;
     let plan = Plan {
         upstreams,

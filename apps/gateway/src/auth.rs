@@ -244,9 +244,18 @@ fn is_trusted(req: &Request) -> bool {
 
 /// Refuses a request without a valid key, leaving it as it is. A
 /// [`Trusted`] read needs none.
-pub async fn require(State(keys): State<Arc<ClientKeys>>, req: Request, next: Next) -> Response {
+pub async fn require(
+    State(keys): State<Arc<ClientKeys>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     match is_trusted(&req) || keys.allows(req.headers()) {
-        true => next.run(req).await,
+        true => {
+            if let Some(client) = keys.identify(req.headers()) {
+                req.extensions_mut().insert(KeyName(client.name.clone()));
+            }
+            next.run(req).await
+        }
         false => unauthorized(),
     }
 }

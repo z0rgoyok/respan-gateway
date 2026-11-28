@@ -9,9 +9,9 @@ use parking_lot::Mutex;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use respan_gateway_core::Fault;
 use respan_gateway_core::futures::future::join_all;
 use respan_gateway_http::http::{HeaderMap, StatusCode};
@@ -146,7 +146,7 @@ impl Models {
     /// when `public_models` is `routes`.
     pub async fn collect(&self) -> (Vec<Value>, Vec<String>) {
         if self.public_models == PublicModels::Routes {
-            return (self.routes().collect(), Vec::new());
+            return (self.routes(None).collect(), Vec::new());
         }
         let (listed, failed) = self.fetch_all().await;
         (self.publish(listed), failed)
@@ -165,21 +165,32 @@ impl Models {
     /// The models clients see: named routes, followed by each provider's
     /// list when `public_models` is `all`.
     fn publish(&self, listed: Vec<Value>) -> Vec<Value> {
-        let routes = self.routes();
+        let routes = self.routes(None);
         match self.public_models {
             PublicModels::All => routes.chain(listed).collect(),
             PublicModels::Routes => routes.collect(),
         }
     }
 
+    async fn list_for(&self, key: Option<Extension<auth::KeyName>>) -> Result<Value, String> {
+        let client = key.as_ref().map(|key| key.0.0.as_str());
+        if self.routes.client_providers(client).is_some() {
+            let data: Vec<_> = self.routes(client).collect();
+            return Ok(json!({ "object": "list", "data": data }));
+        }
+        self.list().await
+    }
+
     /// The routes named for one model, as models a client may ask for:
     /// owned by `routes`, of the kind their first candidate's model is.
-    fn routes(&self) -> impl Iterator<Item = Value> + '_ {
+    fn routes<'a>(&'a self, client: Option<&'a str>) -> impl Iterator<Item = Value> + 'a {
+        let providers = self.routes.client_providers(client);
         let rules = self.routes.rules().iter().filter(|r| !r.is_glob());
-        rules.map(|rule| {
-            let first = rule.to.first().and_then(|c| c.model_for(Some(&rule.name)));
+        rules.filter_map(move |rule| {
+            let targets: Vec<_> = rule.to.iter().filter(|c| providers.is_none_or(|p| p.contains(&c.provider))).collect();
+            let first = targets.first().and_then(|c| c.model_for(Some(&rule.name)));
             let kind = kind_of(first.as_deref().unwrap_or(&rule.name));
-            let to: Vec<String> = rule.to.iter().map(ToString::to_string).collect();
+            let to: Vec<String> = targets.iter().map(ToString::to_string).collect();
             let mut card = json!({
                 "id": rule.name,
                 "object": "model",
@@ -189,7 +200,7 @@ impl Models {
             });
             let mut rates = serde_json::Map::new();
             let mut input_modalities = None;
-            for target in &rule.to {
+            for target in &targets {
                 let model = target
                     .model_for(Some(&rule.name))
                     .and_then(|id| self.routes.catalog().get(&target.provider, &id));
@@ -219,23 +230,26 @@ impl Models {
                     kind: request_kind,
                     format: "openai-chat",
                     model: Some(&rule.name),
-                    client: None,
+                    client,
                     tools: true,
                 }).is_some_and(|plan| matches!(plan.by, By::Rule(selected) if Arc::ptr_eq(&selected, rule)))
             };
+            let reachable = reachable(kind) || (kind != kind::CHAT && reachable(kind::CHAT));
+            if providers.is_some() && !reachable {
+                return None;
+            }
             if let Some(modalities) = input_modalities
                 && !modalities.is_empty()
-                && rule.clients.is_empty()
+                && (providers.is_some() || rule.clients.is_empty())
                 && rule.kinds.is_empty()
-                && (reachable(kind) || (kind != kind::CHAT && reachable(kind::CHAT)))
+                && reachable
             {
                 card["input_modalities"] = json!(modalities);
             }
             if !rates.is_empty() {
                 card["pricing_unit"] = "USD_per_million_tokens".into();
                 if let Some(first) = rates.values().next()
-                    && rule
-                        .to
+                    && targets
                         .iter()
                         .all(|c| rates.get(&c.to_string()) == Some(first))
                 {
@@ -247,7 +261,7 @@ impl Models {
                     card["route"]["pricing_by_target"] = Value::Object(rates);
                 }
             }
-            card
+            Some(card)
         })
     }
 
@@ -382,9 +396,13 @@ pub(crate) fn kind_of(id: &str) -> &'static str {
 
 /// `GET /v1/models`: the merged list in OpenAI's shape, or in Anthropic's
 /// for a request that carries `anthropic-version`, as Anthropic's SDKs send.
-pub async fn list(State(models): State<Arc<Models>>, headers: HeaderMap) -> Response {
+pub async fn list(
+    State(models): State<Arc<Models>>,
+    key: Option<Extension<auth::KeyName>>,
+    headers: HeaderMap,
+) -> Response {
     let anthropic = headers.contains_key("anthropic-version");
-    match (models.list().await, anthropic) {
+    match (models.list_for(key).await, anthropic) {
         (Ok(list), false) => Json(list).into_response(),
         (Ok(list), true) => Json(anthropic_list(&list)).into_response(),
         (Err(why), false) => auth::error(StatusCode::BAD_GATEWAY, "upstream_error", &why),
@@ -464,8 +482,11 @@ fn gemini_models(list: &Value) -> Vec<Value> {
 }
 
 /// `GET /v1beta/models`: the merged list in Gemini's shape.
-pub async fn list_gemini(State(models): State<Arc<Models>>) -> Response {
-    match models.list().await {
+pub async fn list_gemini(
+    State(models): State<Arc<Models>>,
+    key: Option<Extension<auth::KeyName>>,
+) -> Response {
+    match models.list_for(key).await {
         Ok(list) => Json(json!({ "models": gemini_models(&list) })).into_response(),
         Err(why) => gemini_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &why),
     }
@@ -473,8 +494,12 @@ pub async fn list_gemini(State(models): State<Arc<Models>>) -> Response {
 
 /// `GET /v1beta/models/{model}`, or `.../models/models/{model}`: one of the
 /// merged list.
-pub async fn get_gemini(State(models): State<Arc<Models>>, Path(model): Path<String>) -> Response {
-    let list = match models.list().await {
+pub async fn get_gemini(
+    State(models): State<Arc<Models>>,
+    key: Option<Extension<auth::KeyName>>,
+    Path(model): Path<String>,
+) -> Response {
+    let list = match models.list_for(key).await {
         Ok(list) => list,
         Err(why) => return gemini_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &why),
     };
@@ -557,6 +582,73 @@ mod tests {
         assert!(failed.is_empty());
     }
 
+    #[tokio::test]
+    async fn client_catalog_and_fallback_share_the_provider_scope() -> Result<(), String> {
+        let mut mixed = Rule::new(
+            "mixed",
+            vec![
+                Candidate::parse("plan/model"),
+                Candidate::parse("api/model"),
+            ],
+        );
+        mixed.fallback = true;
+        let only_api = Rule::new("paid", vec![Candidate::parse("api/model")]);
+        let speaks = |name: &str| {
+            vec![respan_gateway_plugin_routing::Speaks {
+                kind: "chat",
+                format: "openai-chat".into(),
+                internal: name.into(),
+            }]
+        };
+        let routes = Arc::new(
+            Routes::new()
+                .provider("plan", speaks("plan"))
+                .provider("api", speaks("api"))
+                .rule(mixed)
+                .rule(only_api)
+                .with_client_providers("limited".into(), vec!["plan".into()]),
+        );
+        let models = Models::new(&[], routes.clone(), PublicModels::Routes);
+        let shared = models.list_for(None).await?;
+        let key = Extension(auth::KeyName("limited".into()));
+        let scoped = models.list_for(Some(key)).await?;
+        assert_eq!(
+            shared["data"]
+                .as_array()
+                .ok_or("expected model array")?
+                .len(),
+            2
+        );
+        assert_eq!(
+            scoped["data"]
+                .as_array()
+                .ok_or("expected model array")?
+                .len(),
+            1
+        );
+        assert_eq!(scoped["data"][0]["route"]["to"], json!(["plan/model"]));
+        let plan = |model: &str, client| {
+            routes.plan(&Ask {
+                kind: "chat",
+                format: "openai-chat",
+                model: Some(model),
+                client,
+                tools: true,
+            })
+        };
+        assert_eq!(
+            plan("mixed", None).ok_or("missing shared route")?.to.len(),
+            2
+        );
+        let allowed = plan("mixed", Some("limited")).ok_or("missing scoped route")?;
+        assert_eq!(allowed.to.len(), 1);
+        assert_eq!(allowed.to[0].provider, "plan");
+        for unavailable in ["paid", "api/model", "unknown"] {
+            assert!(plan(unavailable, Some("limited")).is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn public_route_exposes_the_price_of_its_upstream_alias() {
         let models = configured_models(PublicModels::Routes);
@@ -566,7 +658,7 @@ mod tests {
             .routes
             .catalog()
             .set("provider", [upstream].into_iter());
-        let card = models.routes().next().unwrap();
+        let card = models.routes(None).next().unwrap();
         assert_eq!(card["pricing"]["cached_input"], 0.1);
         assert!(card["route"].get("pricing_by_target").is_none());
     }
@@ -595,7 +687,7 @@ mod tests {
         set("primary", vec![Image, Audio]);
         assert!(
             models
-                .routes()
+                .routes(None)
                 .next()
                 .unwrap()
                 .get("input_modalities")
@@ -604,14 +696,14 @@ mod tests {
 
         set("backup", vec![Image]);
         assert_eq!(
-            models.routes().next().unwrap()["input_modalities"],
+            models.routes(None).next().unwrap()["input_modalities"],
             json!(["image"])
         );
 
         set("backup", vec![]);
         assert!(
             models
-                .routes()
+                .routes(None)
                 .next()
                 .unwrap()
                 .get("input_modalities")
@@ -641,7 +733,7 @@ mod tests {
         model.reads(Image);
         routes.catalog().set("chat", [model].into_iter());
         let models = Models::new(&[], routes, PublicModels::Routes);
-        let card = models.routes().next().unwrap();
+        let card = models.routes(None).next().unwrap();
         assert_eq!(card["kind"], "image");
         assert_eq!(card["input_modalities"], json!(["image"]));
     }
@@ -676,7 +768,7 @@ mod tests {
             let models = Models::new(&[], routes, PublicModels::Routes);
             assert!(
                 models
-                    .routes()
+                    .routes(None)
                     .next()
                     .unwrap()
                     .get("input_modalities")
