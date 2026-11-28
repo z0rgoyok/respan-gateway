@@ -471,6 +471,9 @@ impl Default for ResponsesConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingConfig {
+    /// Named client keys restricted to published routes through these providers.
+    #[serde(default)]
+    pub client_providers: std::collections::BTreeMap<String, Vec<String>>,
     /// Retired: the top-level `routes`. Refused with how.
     #[serde(default)]
     pub models: Option<serde::de::IgnoredAny>,

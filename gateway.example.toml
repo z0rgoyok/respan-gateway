@@ -113,6 +113,10 @@ to = "anthropic/{model}"
 # [routes.internal]
 # to   = "openai/gpt-6-luna"
 # when = { clients = ["ops"] }
+# To publish exact routes to a client key and restrict every candidate (including
+# fallbacks) to specific providers, configure [plugins.routing.client_providers]
+# with e.g. ops = ["local"]. Other named clients keep their usual routing.
+
 
 
 # ─── Tools ───────────────────────────────────────────────────────────
