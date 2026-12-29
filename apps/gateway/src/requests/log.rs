@@ -4,11 +4,12 @@
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::io::IsTerminal;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use respan_gateway_core::Extensions;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -50,6 +51,8 @@ impl ProviderStats {
 #[derive(Debug)]
 pub struct Entry {
     record: Mutex<RequestRecord>,
+    // Адрес соединения нужен только в серверном журнале, без передачи в API истории.
+    peer_ip: Option<IpAddr>,
     started: Instant,
     finished: AtomicBool,
     /// Set by the plugin once it sees the request: its end hook is then
@@ -209,6 +212,10 @@ impl RequestLog {
         };
         let entry = Arc::new(Entry {
             record: Mutex::new(record),
+            peer_ip: req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|peer| peer.0.ip().to_canonical()),
             started: Instant::now(),
             finished: AtomicBool::new(false),
             recorded: AtomicBool::new(false),
@@ -262,7 +269,8 @@ impl RequestLog {
         };
         self.publish(entry);
         if format != LogFormat::Off {
-            self.print(format, &record);
+            let peer_ip = entry.peer_ip.filter(|_| record.client.is_some());
+            self.print(format, &record, peer_ip);
         }
     }
 }
@@ -270,18 +278,21 @@ impl RequestLog {
 impl RequestLog {
     /// Writes a finished request to stderr: a warning if it was refused, an
     /// error if it failed.
-    fn print(&self, format: LogFormat, record: &RequestRecord) {
+    fn print(&self, format: LogFormat, record: &RequestRecord, peer_ip: Option<IpAddr>) {
         let level = match record.status {
             _ if record.error.is_some() => Level::Error,
             Some(s) if s >= 500 => Level::Error,
             Some(s) if s >= 400 => Level::Warn,
             _ => Level::Info,
         };
-        let fields = match serde_json::to_value(record) {
-            Ok(Value::Object(fields)) => fields,
-            _ => Map::new(),
-        };
         if format == LogFormat::Json {
+            let mut fields = match serde_json::to_value(record) {
+                Ok(Value::Object(fields)) => fields,
+                _ => Map::new(),
+            };
+            if let Some(ip) = peer_ip {
+                fields.insert("peer_ip".into(), Value::String(ip.to_string()));
+            }
             eprintln!("{}", format.line(level, "request", fields));
             return;
         }
@@ -290,7 +301,9 @@ impl RequestLog {
             .then(|| terminal_size::terminal_size().map(|(w, _)| usize::from(w.0)))
             .flatten();
         let status = record.status.map_or("-".to_owned(), |s| s.to_string());
-        let lines = lay_out(parts(record), width).into_iter().enumerate();
+        let lines = lay_out(parts(record, peer_ip), width)
+            .into_iter()
+            .enumerate();
         let text: Vec<String> = lines
             .map(|(i, line)| {
                 // Each part escaped, so a client's text styles nothing.
@@ -330,7 +343,7 @@ const PREFIX: usize = 20;
 
 /// One finished request, after its status: how long it took, what it asked
 /// of whom, then the details, its id, and why it failed.
-fn parts(r: &RequestRecord) -> Vec<Part> {
+fn parts(r: &RequestRecord, peer_ip: Option<IpAddr>) -> Vec<Part> {
     let mut parts = Vec::new();
     // A tail part may go on a line of its own.
     let mut push = |before, text: String, style, tail| {
@@ -391,6 +404,9 @@ fn parts(r: &RequestRecord) -> Vec<Part> {
     }
     if let Some(client) = &r.client {
         details.push(format!("client {client}"));
+        if let Some(ip) = peer_ip {
+            details.push(format!("peer_ip={ip}"));
+        }
     }
     if !details.is_empty() {
         push("  ", details.join(" · "), "2", true);
@@ -405,7 +421,7 @@ fn parts(r: &RequestRecord) -> Vec<Part> {
 /// The line of `parts`, unstyled.
 #[cfg(test)]
 fn line(r: &RequestRecord) -> String {
-    parts(r)
+    parts(r, None)
         .iter()
         .map(|p| format!("{}{}", p.before, p.text))
         .collect()
@@ -511,6 +527,40 @@ pub fn attribute(extensions: &Extensions, client: &str) {
 mod tests {
     use super::*;
     use crate::requests::record::Usage;
+
+    #[test]
+    fn peer_ip_comes_only_from_the_connection_and_stays_out_of_history() {
+        let log = RequestLog::new(&Config::default());
+        let mut req = Request::new(axum::body::Body::empty());
+        req.headers_mut()
+            .insert("x-forwarded-for", "203.0.113.1".parse().unwrap());
+        assert_eq!(log.start(&req).peer_ip, None);
+        for (addr, expected) in [
+            ("192.0.2.1:3333", "192.0.2.1"),
+            ("[::ffff:192.0.2.1]:3333", "192.0.2.1"),
+            ("[2001:db8::1]:3333", "2001:db8::1"),
+        ] {
+            req.extensions_mut()
+                .insert(ConnectInfo(addr.parse::<SocketAddr>().unwrap()));
+            let entry = log.start(&req);
+            assert_eq!(entry.peer_ip, Some(expected.parse().unwrap()));
+            entry.record().client = Some("test".into());
+            let record = entry.snapshot();
+            assert!(
+                !serde_json::to_value(&record)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .contains_key("peer_ip")
+            );
+            let detail = format!("client test · peer_ip={expected}");
+            assert!(
+                parts(&record, entry.peer_ip)
+                    .iter()
+                    .any(|p| p.text == detail)
+            );
+        }
+    }
 
     #[test]
     fn a_fraction_of_a_cent_keeps_two_digits() {

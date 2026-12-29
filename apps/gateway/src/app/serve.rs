@@ -28,7 +28,11 @@ impl App {
         let shared = self.shared.clone();
         let grace = move || shared.current().config.shutdown_grace.unwrap_or(SHUTDOWN);
         let (deadline_sender, mut deadline) = tokio::sync::oneshot::channel();
-        let serve = axum::serve(listener, self.router.clone())
+        let service = self
+            .router
+            .clone()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let serve = axum::serve(listener, service)
             .with_graceful_shutdown({
                 let grace = grace.clone();
                 async move {
