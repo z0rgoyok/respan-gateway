@@ -200,12 +200,14 @@ impl Models {
             });
             let mut rates = serde_json::Map::new();
             let mut input_modalities = None;
+            let mut context_window: Option<Option<u64>> = None;
+            let mut max_output_tokens: Option<Option<u64>> = None;
             for target in &targets {
                 let model = target
                     .model_for(Some(&rule.name))
                     .and_then(|id| self.routes.catalog().get(&target.provider, &id));
                 // A public route can change targets between requests. An unknown target
-                // provides no evidence that a modality works across the whole route.
+                // provides no evidence that a modality or token limit works across the whole route.
                 let target_modalities = model
                     .as_ref()
                     .map(|model| model.input_modalities.as_slice())
@@ -213,6 +215,24 @@ impl Models {
                 input_modalities
                     .get_or_insert_with(|| target_modalities.to_vec())
                     .retain(|modality| target_modalities.contains(modality));
+                let target_window = model
+                    .as_ref()
+                    .and_then(|model| model.context_window)
+                    .filter(|&tokens| tokens > 0);
+                context_window = Some(match (context_window, target_window) {
+                    (None, window) => window,
+                    (Some(Some(current)), Some(window)) => Some(current.min(window)),
+                    _ => None,
+                });
+                let target_output = model
+                    .as_ref()
+                    .and_then(|model| model.max_output_tokens)
+                    .filter(|&tokens| tokens > 0);
+                max_output_tokens = Some(match (max_output_tokens, target_output) {
+                    (None, output) => output,
+                    (Some(Some(current)), Some(output)) => Some(current.min(output)),
+                    _ => None,
+                });
                 if let Some(model) = model
                     && let Some(price) = model.price
                 {
@@ -222,7 +242,7 @@ impl Models {
                     );
                 }
             }
-            // The shared list cannot promise modalities for a bypassable rule.
+            // The shared list cannot promise modalities or token limits for a bypassable rule.
             // An image-named model may also serve Chat Completions. Check that
             // protocol's kind in addition to the catalog category.
             let reachable = |request_kind| {
@@ -238,13 +258,23 @@ impl Models {
             if providers.is_some() && !reachable {
                 return None;
             }
-            if let Some(modalities) = input_modalities
-                && !modalities.is_empty()
-                && (providers.is_some() || rule.clients.is_empty())
+            let guaranteed = (providers.is_some() || rule.clients.is_empty())
                 && rule.kinds.is_empty()
-                && reachable
-            {
-                card["input_modalities"] = json!(modalities);
+                && reachable;
+            if guaranteed {
+                if let Some(modalities) = input_modalities
+                    && !modalities.is_empty()
+                {
+                    card["input_modalities"] = json!(modalities);
+                }
+                if let Some(Some(window)) = context_window {
+                    card["context_window"] = json!(window);
+                    if let Some(Some(output)) = max_output_tokens {
+                        card["max_output_tokens"] = json!(output.min(window));
+                    }
+                } else if let Some(Some(output)) = max_output_tokens {
+                    card["max_output_tokens"] = json!(output);
+                }
             }
             if !rates.is_empty() {
                 card["pricing_unit"] = "USD_per_million_tokens".into();
@@ -756,6 +786,7 @@ mod tests {
             );
             let mut model = Model::new("model");
             model.reads(Image);
+            model.context_window = Some(1_000_000);
             routes.catalog().set("image", [model].into_iter());
             let ask = Ask {
                 kind: "chat",
@@ -766,15 +797,46 @@ mod tests {
             };
             assert_eq!(routes.plan(&ask).unwrap().to[0].provider, "text");
             let models = Models::new(&[], routes, PublicModels::Routes);
-            assert!(
-                models
-                    .routes(None)
-                    .next()
-                    .unwrap()
-                    .get("input_modalities")
-                    .is_none()
-            );
+            let card = models.routes(None).next().unwrap();
+            assert!(card.get("input_modalities").is_none());
+            assert!(card.get("context_window").is_none());
         }
+    }
+
+    #[test]
+    fn a_route_publishes_the_minimum_context_window_shared_by_all_targets() {
+        let routes = Routes::new()
+            .provider("primary", vec![chat_format("primary")])
+            .provider("backup", vec![chat_format("backup")])
+            .rule(Rule::new(
+                "long",
+                vec![
+                    Candidate::parse("primary/model"),
+                    Candidate::parse("backup/model"),
+                ],
+            ));
+        let models = Models::new(&[], Arc::new(routes), PublicModels::Routes);
+        let set = |provider, context_window, max_output_tokens| {
+            let mut model = Model::new("model");
+            model.context_window = context_window;
+            model.max_output_tokens = max_output_tokens;
+            models.routes.catalog().set(provider, [model].into_iter());
+        };
+
+        set("primary", Some(1_050_000), Some(64_000));
+        let card = models.routes(None).next().unwrap();
+        assert!(card.get("context_window").is_none());
+        assert!(card.get("max_output_tokens").is_none());
+
+        set("backup", Some(1_000_000), Some(32_000));
+        let card = models.routes(None).next().unwrap();
+        assert_eq!(card["context_window"], json!(1_000_000));
+        assert_eq!(card["max_output_tokens"], json!(32_000));
+
+        set("backup", Some(0), Some(32_000));
+        let card = models.routes(None).next().unwrap();
+        assert!(card.get("context_window").is_none());
+        assert_eq!(card["max_output_tokens"], json!(32_000));
     }
 
     #[test]
